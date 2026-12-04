@@ -29,6 +29,12 @@ const ROLE_COLORS = {
   admin: 'text-rust bg-rust/10',
 };
 
+const ROLE_LABELS = {
+  student: 'Student',
+  teacher: 'Teacher',
+  admin: 'Admin',
+};
+
 function renderRoleIcon(role) {
   const Icon = ROLE_ICONS[role];
   return <Icon className="w-3 h-3 inline mr-1" />;
@@ -119,7 +125,7 @@ function UserList({ users, loading, formatDistanceToNow, handleRoleChange, handl
       <div className="p-12 text-center min-w-0">
         <Users className="w-16 h-16 text-chalk/30 mx-auto mb-4" />
         <h3 className="font-display font-medium text-lg text-chalk mb-2">No users found</h3>
-        <p className="text-chalk/60">Add your first teacher to get started</p>
+        <p className="text-chalk/60">Add your first user to get started</p>
       </div>
     );
   }
@@ -179,15 +185,16 @@ export function AdminUsersPage() {
     }
     setSubmitting(true);
     try {
-      const res = await adminApi.createTeacher({
+      const res = await adminApi.createUser({
         name: formData.name,
         email: formData.email,
         password: formData.password,
+        role: formData.role,
         department: formData.department,
         subjects: formData.subjects.split(',').map(s => s.trim()).filter(Boolean),
       });
       setShowCreateModal(false);
-      setSuccess(`User ${res.data?.teacher?.email || formData.email.trim()} created successfully`);
+      setSuccess(`${ROLE_LABELS[formData.role] || 'User'} ${res.data?.user?.email || formData.email.trim()} created successfully`);
       setFormData({ name: '', email: '', password: '', role: 'teacher', department: '', subjects: '' });
       fetchUsers();
     } catch (err) {
@@ -242,7 +249,7 @@ export function AdminUsersPage() {
         </div>
         <Button onClick={openCreate} className="flex-shrink-0">
           <UserPlus className="w-4 h-4" />
-          Add Teacher
+          Add User
         </Button>
       </div>
 
@@ -283,7 +290,9 @@ export function AdminUsersPage() {
         <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/50 backdrop-blur-sm animate-in">
           <div className="w-full max-w-md bg-chalkboard border border-rule-line rounded-xl p-6 animate-in max-h-[90vh] overflow-y-auto">
             <div className="flex items-center justify-between mb-4">
-              <h2 className="font-display font-medium text-xl text-chalk">Create Teacher Account</h2>
+              <h2 className="font-display font-medium text-xl text-chalk">
+                Create {ROLE_LABELS[formData.role] || 'User'} Account
+              </h2>
               <button onClick={() => { setShowCreateModal(false); setError(''); }} className="p-1 text-chalk/50 hover:text-chalk">
                 <X className="w-5 h-5" />
               </button>
@@ -294,14 +303,40 @@ export function AdminUsersPage() {
               </div>
             )}
             <form onSubmit={handleCreate} className="space-y-4">
-              <Input label="Full Name" value={formData.name} onChange={(e) => setFormData(prev => ({ ...prev, name: e.target.value }))} placeholder="Dr. Jane Smith" required />
-              <Input label="Email" type="email" value={formData.email} onChange={(e) => setFormData(prev => ({ ...prev, email: e.target.value }))} placeholder="teacher@paruluniversity.ac.in" required />
+              <Select
+                label="Role"
+                value={formData.role}
+                onChange={(e) => {
+                  const role = e.target.value;
+                  // Drop values for fields the selected role no longer shows so
+                  // stale text from a previous choice is not submitted.
+                  setFormData(prev => ({
+                    ...prev,
+                    role,
+                    department: role === 'admin' ? '' : prev.department,
+                    subjects: role === 'teacher' ? prev.subjects : '',
+                  }));
+                }}
+                options={[
+                  { value: 'student', label: 'Student' },
+                  { value: 'teacher', label: 'Teacher' },
+                  { value: 'admin', label: 'Admin' },
+                ]}
+              />
+              <Input label="Full Name" value={formData.name} onChange={(e) => setFormData(prev => ({ ...prev, name: e.target.value }))} placeholder="Jane Smith" required />
+              <Input label="Email" type="email" value={formData.email} onChange={(e) => setFormData(prev => ({ ...prev, email: e.target.value }))} placeholder="user@paruluniversity.ac.in" required />
               <Input label="Password" type="password" value={formData.password} onChange={(e) => setFormData(prev => ({ ...prev, password: e.target.value }))} placeholder="Min 8 characters" required />
-              <Input label="Department" value={formData.department} onChange={(e) => setFormData(prev => ({ ...prev, department: e.target.value }))} placeholder="Computer Science Engineering" />
-              <Input label="Subjects (comma-separated)" value={formData.subjects} onChange={(e) => setFormData(prev => ({ ...prev, subjects: e.target.value }))} placeholder="Data Structures, Algorithms, Database Systems" />
+              {formData.role !== 'admin' && (
+                <Input label="Department" value={formData.department} onChange={(e) => setFormData(prev => ({ ...prev, department: e.target.value }))} placeholder="Computer Science Engineering" />
+              )}
+              {formData.role === 'teacher' && (
+                <Input label="Subjects (comma-separated)" value={formData.subjects} onChange={(e) => setFormData(prev => ({ ...prev, subjects: e.target.value }))} placeholder="Data Structures, Algorithms, Database Systems" />
+              )}
               <div className="flex gap-2 pt-2">
                 <Button type="button" variant="secondary" onClick={() => { setShowCreateModal(false); setError(''); }} className="flex-1">Cancel</Button>
-                <Button type="submit" loading={submitting} className="flex-1">Create Teacher</Button>
+                <Button type="submit" loading={submitting} className="flex-1">
+                  Create {ROLE_LABELS[formData.role] || 'User'}
+                </Button>
               </div>
             </form>
           </div>

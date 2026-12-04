@@ -11,6 +11,7 @@
     "test:guest": "node --test tests/guest.test.js"
   },
   "dependencies": {
+    "@chroma-core/default-embed": "^0.1.9",
     "bcryptjs": "^2.4.3",
     "bullmq": "^5.8.0",
     "canvas": "^3.2.3",

@@ -208,9 +208,15 @@ router.delete('/departments/:name', validateParams(departmentNameSchema), async 
   }
 });
 
-router.post('/teachers', validate(createTeacherSchema), async (req, res, next) => {
+// Role is optional and defaults to teacher so the legacy /teachers endpoint
+// (and any existing clients) keep working exactly as before.
+const createUserSchema = createTeacherSchema.extend({
+  role: z.enum(['student', 'teacher', 'admin']).optional().default('teacher'),
+});
+
+async function createUser(req, res, next) {
   try {
-    const { name, email, password, department, subjects } = req.body;
+    const { name, email, password, department, subjects, role = 'teacher' } = req.body;
     const normalizedEmail = email.trim().toLowerCase();
 
     // Check for existing user
@@ -227,22 +233,31 @@ router.post('/teachers', validate(createTeacherSchema), async (req, res, next) =
     // Validate subjects - trim and filter empty
     const subjectList = (subjects || []).map(s => s.trim()).filter(Boolean);
 
-    const teacher = await User.create({
+    const created = await User.create({
       name: name.trim(),
       email: normalizedEmail,
       passwordHash: password, // pre-save hook will hash
-      role: 'teacher',
+      role,
       department: department?.trim() || undefined,
       subjects: subjectList,
     });
 
     res.status(201).json({
+      user: {
+        id: created._id,
+        name: created.name,
+        email: created.email,
+        role: created.role,
+        department: created.department,
+        subjects: created.subjects,
+      },
+      // Backwards-compatible alias for callers that read `teacher`.
       teacher: {
-        id: teacher._id,
-        name: teacher.name,
-        email: teacher.email,
-        department: teacher.department,
-        subjects: teacher.subjects,
+        id: created._id,
+        name: created.name,
+        email: created.email,
+        department: created.department,
+        subjects: created.subjects,
       },
     });
   } catch (error) {
@@ -261,7 +276,10 @@ router.post('/teachers', validate(createTeacherSchema), async (req, res, next) =
     }
     next(error);
   }
-});
+}
+
+router.post('/teachers', validate(createUserSchema), createUser);
+router.post('/users', validate(createUserSchema), createUser);
 
 router.get('/users', validateQuery(z.object({
   role: z.enum(['student', 'teacher', 'admin']).optional().or(z.literal('')),

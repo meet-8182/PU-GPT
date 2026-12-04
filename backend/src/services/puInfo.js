@@ -26,6 +26,60 @@ async function getPuInfoCollection() {
   }
 }
 
+// Reindexing every approved document is expensive, so only attempt a repair
+// when the vector collection is missing data, and at most once per cooldown.
+const REINDEX_COOLDOWN_MS = 60 * 1000;
+let lastReindexAttempt = 0;
+let reindexInFlight = null;
+
+/**
+ * Chroma can outlive (or be restarted independently of) MongoDB. When that
+ * happens the approved documents still exist in MongoDB but their chunks are
+ * gone from `pu_info`, so every guest question silently falls back to the
+ * contact block. Detect that mismatch and rebuild the index from the stored
+ * text so the assistant recovers without manual intervention.
+ */
+async function ensurePuInfoIndexed(collection) {
+  if (reindexInFlight) return reindexInFlight;
+  if (Date.now() - lastReindexAttempt < REINDEX_COOLDOWN_MS) return;
+
+  // Throttle the health check itself to once per cooldown window.
+  lastReindexAttempt = Date.now();
+
+  const approvedDocs = await UniversityInfo.find({
+    approved: true,
+    status: 'approved',
+  });
+
+  if (approvedDocs.length === 0) return;
+
+  const expectedChunks = approvedDocs.reduce(
+    (sum, doc) => sum + Math.max(1, Number(doc.chunkCount) || 0),
+    0
+  );
+  const actualChunks = await collection.count();
+  if (actualChunks >= expectedChunks) return;
+
+  reindexInFlight = (async () => {
+    console.warn(
+      `[PuInfo] Vector index has ${actualChunks} chunks but ${expectedChunks} were expected; reindexing approved university information.`
+    );
+    for (const doc of approvedDocs) {
+      try {
+        await indexUniversityInfo(doc, { text: doc.text || '' });
+      } catch (error) {
+        console.error('[PuInfo] Self-heal reindex failed for', doc._id.toString(), error.message);
+      }
+    }
+  })();
+
+  try {
+    await reindexInFlight;
+  } finally {
+    reindexInFlight = null;
+  }
+}
+
 /**
  * Chroma filter for guest retrieval. Only approved, currently-valid documents
  * may be returned. Exported so it can be unit-tested without Chroma.
@@ -303,6 +357,15 @@ export async function reindexUniversityInfo(doc) {
  */
 export async function searchPuInfo(query, { topK = GUEST_TOP_K, now = Date.now() } = {}) {
   const collection = await getPuInfoCollection();
+
+  // Repair a missing/stale vector index before searching so a Chroma restart
+  // does not leave the guest assistant permanently unable to answer.
+  try {
+    await ensurePuInfoIndexed(collection);
+  } catch (error) {
+    console.error('[PuInfo] Index health check failed:', error.message);
+  }
+
   const queryEmbedding = await generateEmbeddings([query]);
 
   const results = await collection.query({

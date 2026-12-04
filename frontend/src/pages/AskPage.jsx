@@ -10,6 +10,7 @@ import { MessageRenderer } from '@/components/ui/MessageRenderer';
 import { chatApi } from '@/utils/api';
 import { ConversationHistoryPanel } from '@/components/ui/ConversationHistoryPanel';
 import { useSpeechToText } from '@/hooks/useSpeechToText';
+import { notifyHistoryChanged } from '@/utils/historyEvents';
 import { Orb } from '@yogesharc/thinking-orbs';
 
 const SUGGESTION_LABELS = {
@@ -136,7 +137,10 @@ export function AskPage() {
   const [showHistoryPanel, setShowHistoryPanel] = useState(false);
   const [historyMessages, setHistoryMessages] = useState([]);
   const [plusMenuOpen, setPlusMenuOpen] = useState(false);
-  const messagesEndRef = useRef(null);
+  const threadWrapRef = useRef(null);
+  const scrollRafRef = useRef(0);
+  const citationsRef = useRef([]);
+  const permissionPromptRef = useRef(null);
   const textareaRef = useRef(null);
   const fileInputRef = useRef(null);
   const plusMenuRef = useRef(null);
@@ -369,10 +373,21 @@ export function AskPage() {
 
     handledNewChatRef.current = false;
 
-    // If we just received a conversationId from SSE, don't reload it from URL.
-    // The SSE event is the authoritative source for newly created conversations.
-    if (sseConversationIdRef.current && urlConversationId === sseConversationIdRef.current) {
-      return;
+    // React Router 7 commits URL navigations inside a transition, so after the
+    // SSE stream creates (or updates) the conversation the URL can still be
+    // stale for a render. During that window `conversationId` is already set in
+    // state but `urlConversationId` is still null, which previously matched the
+    // "URL lost its conversation" branch below and wiped the live thread. Guard
+    // on the id the SSE stream reported so a freshly created conversation is
+    // never cleared before the URL catches up.
+    const sseId = sseConversationIdRef.current;
+    if (sseId) {
+      // URL has caught up with the SSE-created conversation - nothing to do.
+      if (urlConversationId === sseId) return;
+      // URL has not committed yet; keep the in-memory thread intact.
+      if (!urlConversationId) return;
+      // A different conversation was explicitly selected from the URL.
+      sseConversationIdRef.current = null;
     }
 
     // Check for conversation ID in URL
@@ -440,12 +455,25 @@ export function AskPage() {
     removePendingFile,
   ]);
 
-  // Scroll to the latest message
+  // Keep the latest message in view. Scroll the thread container directly
+  // rather than scrollIntoView so the outer page can never move. Every update
+  // is coalesced into a single instant jump per animation frame: animating
+  // ("smooth") on every streamed token restarts the animation constantly and
+  // looks like the screen is shaking, and a smooth scroll that is still
+  // animating after the answer finishes leaves a visible gap above the
+  // composer. Jumping straight to the bottom avoids both.
   useEffect(() => {
-    messagesEndRef.current?.scrollIntoView({
-      behavior: 'smooth',
+    if (scrollRafRef.current) return;
+    scrollRafRef.current = requestAnimationFrame(() => {
+      scrollRafRef.current = 0;
+      const node = threadWrapRef.current;
+      if (node) node.scrollTop = node.scrollHeight;
     });
   }, [messages, currentAnswer, streaming, generatingImage]);
+
+  useEffect(() => () => {
+    if (scrollRafRef.current) cancelAnimationFrame(scrollRafRef.current);
+  }, []);
 
   // Cleanup object URLs when messages change or component unmounts
   useEffect(() => {
@@ -474,6 +502,8 @@ export function AskPage() {
     setStatus(null);
     setPendingQuery(null);
     setPlusMenuOpen(false);
+    sseConversationIdRef.current = null;
+    lastLoadedConvIdRef.current = null;
     // Keep the selected subject in the URL so the sidebar stays in sync.
     setSearchParams(prev => {
       const newParams = new URLSearchParams(prev);
@@ -645,6 +675,9 @@ export function AskPage() {
     setPermissionPrompt(null);
     setGeneratingImage(false);
     setGeneratedImageData(null);
+    setCitations([]);
+    citationsRef.current = [];
+    permissionPromptRef.current = null;
 
     // Build attachment object for the user message (includes previewUrl for rendering)
     const attachment = pendingFile ? {
@@ -734,7 +767,7 @@ export function AskPage() {
               console.log(`[Chat] SSE event #${eventCount}:`, parsed.type, parsed.status || parsed.content ? 'content' : '');
               handleStreamEvent(parsed);
               // Accumulate content for final message
-              if (parsed.type === 'content' && parsed.content) {
+              if (parsed.content) {
                 fullAnswer += parsed.content;
               }
             } catch (parseErr) {
@@ -755,7 +788,7 @@ export function AskPage() {
             if (data !== '[DONE]') {
               const parsed = JSON.parse(data);
               handleStreamEvent(parsed);
-              if (parsed.type === 'content' && parsed.content) {
+              if (parsed.content) {
                 fullAnswer += parsed.content;
               }
             }
@@ -766,20 +799,30 @@ export function AskPage() {
         }
       }
 
-      // Only add assistant message for streaming responses with actual content
-      if (fullAnswer.trim() || generatedImageData) {
+      // Only add a bubble when there is something to show. Appending an empty
+      // assistant message left a blank bubble (visible as extra padding between
+      // the answer and the composer) and an empty entry after refresh.
+      const assistantContent = fullAnswer || (generatedImageData ? '[Generated Image]' : '');
+      const answerCitations = citationsRef.current;
+      if (assistantContent.trim() || answerCitations.length > 0) {
         const assistantMessage = {
           role: 'assistant',
-          content: fullAnswer || (generatedImageData ? '[Generated Image]' : ''),
-          citations,
+          content: assistantContent,
+          citations: answerCitations,
           webSources: [],
-         isWebSearch: rawQuestion.startsWith('\\'),  // Set based on whether it was a web search
+          isWebSearch: rawQuestion.startsWith('\\'),  // Set based on whether it was a web search
           timestamp: new Date().toISOString()
         };
         setMessages(prev => [...prev, assistantMessage]);
-      } else if (!permissionPrompt && !error) {
-        // Stream finished but no answer received
+      }
+      // If no meaningful content, show error
+      if (!fullAnswer.trim() && !generatedImageData && !permissionPromptRef.current && !error) {
         setError('No answer received, please try again.');
+      }
+      // The answer is now persisted; refresh sidebar/history list.
+      const activeConversationId = sseConversationIdRef.current || conversationId;
+      if (activeConversationId) {
+        notifyHistoryChanged({ conversationId: activeConversationId, updated: true });
       }
       setStreaming(false);
 
@@ -810,6 +853,7 @@ export function AskPage() {
         break;
       case 'citations':
         if (parsed.citations) {
+          citationsRef.current = parsed.citations;
           setCitations(parsed.citations);
         }
         break;
@@ -823,6 +867,9 @@ export function AskPage() {
             newParams.set('conversation', parsed.id);
             return newParams;
           });
+          // The conversation now exists server-side; tell the sidebar/history
+          // list to refetch so the new chat appears without a page refresh.
+          notifyHistoryChanged({ conversationId: parsed.id, created: true });
         }
         break;
       case 'ocr_text':
@@ -847,6 +894,7 @@ export function AskPage() {
       case 'permission':
         // Handle permission prompt from backend
         if (parsed.permissionPrompt) {
+          permissionPromptRef.current = parsed.permissionPrompt;
           setPermissionPrompt(parsed.permissionPrompt);
           setStreaming(false);
         }
@@ -859,6 +907,7 @@ export function AskPage() {
           setCurrentAnswer(prev => prev + parsed.content);
         } else if (parsed.needsPermission && parsed.permissionPrompt) {
           // Legacy format support
+          permissionPromptRef.current = parsed.permissionPrompt;
           setPermissionPrompt(parsed.permissionPrompt);
           setStreaming(false);
         }
@@ -901,6 +950,9 @@ export function AskPage() {
     setStreaming(true);
     setCurrentAnswer('');
     setPermissionPrompt(null);
+    permissionPromptRef.current = null;
+    setCitations([]);
+    citationsRef.current = [];
     setStatus({ status: 'Searching the web...', stage: 'webSearch' });
 
     const controller = new AbortController();
@@ -958,7 +1010,7 @@ export function AskPage() {
               eventCount++;
               console.log(`[Chat] Confirm-web-search SSE event #${eventCount}:`, parsed.type, parsed.status || parsed.content ? 'content' : '');
               handleStreamEvent(parsed);
-              if (parsed.type === 'content' && parsed.content) {
+              if (parsed.content) {
                 fullAnswer += parsed.content;
               }
             } catch (parseErr) {
@@ -978,7 +1030,7 @@ export function AskPage() {
             if (data !== '[DONE]') {
               const parsed = JSON.parse(data);
               handleStreamEvent(parsed);
-              if (parsed.type === 'content' && parsed.content) {
+              if (parsed.content) {
                 fullAnswer += parsed.content;
               }
             }
@@ -993,7 +1045,7 @@ export function AskPage() {
         const assistantMessage = {
           role: 'assistant',
           content: fullAnswer,
-          citations,
+          citations: citationsRef.current,
           webSources: [],
           isWebSearch: true,
           timestamp: new Date().toISOString()
@@ -1001,6 +1053,10 @@ export function AskPage() {
         setMessages(prev => [...prev, assistantMessage]);
       } else {
         setError('No answer received from web search, please try again.');
+      }
+      const activeConversationId = sseConversationIdRef.current || conversationId;
+      if (activeConversationId) {
+        notifyHistoryChanged({ conversationId: activeConversationId, updated: true });
       }
       setStreaming(false);
 
@@ -1056,7 +1112,7 @@ export function AskPage() {
   return (
     <div className={`pu-ask-page ${hasThread ? 'has-thread' : 'is-empty'}`}>
       {hasThread && (
-        <div className="pu-thread-wrap">
+        <div className="pu-thread-wrap" ref={threadWrapRef}>
           <div className="pu-thread">
             <div className="pu-thread-toolbar">
               <span className="pu-thread-subject">
@@ -1077,7 +1133,7 @@ export function AskPage() {
 
             {messages.map((msg, index) => (
               <div
-                key={index}
+                key={msg.id || msg.content?.substring(0, 20)}
                 className={`pu-msg ${msg.role}`}
                 data-message-role={msg.role}
                 data-message-index={index}
@@ -1163,15 +1219,14 @@ export function AskPage() {
                     )}
                   </div>
                   <div className="pu-msg-bubble">
-                    {streaming && (
+                    {streaming && !currentAnswer && (
                       <div
-                        className={`pu-orb-loading${currentAnswer ? ' is-hiding' : ''}`}
+                        className="pu-orb-loading"
                         role="status"
                         aria-live="polite"
-                        aria-hidden={currentAnswer ? 'true' : undefined}
                       >
                         <Orb
-                          state="compacting"
+                          state="thinking"
                           size={100}
                           speed={1.2}
                           density={1.5}
@@ -1212,7 +1267,6 @@ export function AskPage() {
               </div>
             )}
 
-            <div ref={messagesEndRef} />
           </div>
         </div>
       )}

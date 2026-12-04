@@ -88,6 +88,7 @@ export const adminApi = {
   subjects: () => api.get('/admin/subjects'),
   createSubject: (data) => api.post('/admin/subjects', data),
   createTeacher: (data) => api.post('/admin/teachers', data),
+  createUser: (data) => api.post('/admin/users', data),
   users: (params) => api.get('/admin/users', { params }),
   updateUserRole: (id, role) => api.patch(`/admin/users/${id}/role`, { role }),
   deleteUser: (id) => api.delete(`/admin/users/${id}`),
@@ -97,8 +98,17 @@ export const adminApi = {
 export const guestApi = {
   infoStatus: () => api.get('/public/info-status'),
   feedback: (vote) => api.post('/public/feedback', { vote }),
-  /** Ask the public assistant. Returns the raw axios Response so the caller can read the SSE body. No auth header is sent and nothing is stored server-side. */
-  ask: ({ message, history }, signal) => api.post('/public/ask', { message, history }),
+  /**
+   * Ask the public assistant. Uses fetch (not axios) because the caller reads
+   * the SSE body incrementally via response.body.getReader(). No auth header is
+   * sent and nothing is stored server-side.
+   */
+  ask: ({ message, history }, signal) => fetch('/api/public/ask', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ message, history }),
+    signal,
+  }),
 };
 
 export const universityInfoApi = {
