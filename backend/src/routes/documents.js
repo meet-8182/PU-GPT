@@ -3,7 +3,7 @@ import express from 'express';
 import multer from 'multer';
 import path from 'path';
 import { v4 as uuidv4 } from 'uuid';
-import { Document } from '../models/index.js';
+import { Document, Subject } from '../models/index.js';
 import {
   requireAuth,
   authorize,
@@ -13,6 +13,12 @@ import {
   AppError,
 } from '../middleware/index.js';
 import { config } from '../config/index.js';
+import {
+  departmentMatcher,
+  normalizeDepartment,
+  normalizeSemester,
+  semesterMatcher,
+} from '../utils/documentScope.js';
 import { processDocument, processDocumentWithText, deleteDocumentChunks } from '../services/ingestion.js';
 import { extractText } from '../services/ocrService.js';
 import { safeDeleteFile } from '../utils/fileValidation.js';
@@ -249,12 +255,53 @@ router.post('/upload', authorize('teacher', 'admin'), docUpload.single('file'), 
       });
     }
 
-    const { college, department, subject, semester, unit } = parsed.data;
+    const { college, subject, unit } = parsed.data;
+    let department = normalizeDepartment(parsed.data.department || req.user.department);
+    let semester = normalizeSemester(parsed.data.semester);
+
+    // Subject records carry the authoritative department and semester. Use
+    // them for uploaded documents so student filtering never relies on stale
+    // form values (for example, a semester filter left on "1").
+    let subjectRecord = null;
+    if (department) {
+      const subjectFilter = {
+        name: subject,
+        department: departmentMatcher(department),
+      };
+
+      // Prefer the exact semester when the form supplies one (a subject name
+      // can exist in several semesters). Fall back to name + department so a
+      // stale default semester still picks up the subject's real metadata.
+      if (semester) {
+        subjectRecord = await Subject.findOne({
+          ...subjectFilter,
+          semester: semesterMatcher(semester),
+        }).collation({ locale: 'en', strength: 2 });
+      }
+      if (!subjectRecord) {
+        subjectRecord = await Subject.findOne(subjectFilter)
+          .collation({ locale: 'en', strength: 2 });
+      }
+
+      if (subjectRecord) {
+        department = normalizeDepartment(subjectRecord.department);
+        semester = normalizeSemester(subjectRecord.semester);
+      }
+    }
 
     // Check if teacher has access to this subject
-    if (req.user.role === 'teacher' && !(req.user.subjects || []).includes(subject)) {
-      await safeDeleteFile(req.file.path);
-      throw new AppError('You do not have permission to upload to this subject', 403);
+    if (req.user.role === 'teacher') {
+      const assignedByName = (req.user.subjects || []).some(
+        (name) => String(name).toLowerCase() === String(subject).toLowerCase()
+      );
+      const assignedByRecord = (subjectRecord?.teachers || []).some(
+        (teacherId) => String(teacherId) === String(req.user._id)
+      );
+
+      if (!assignedByName && !assignedByRecord) {
+        await safeDeleteFile(req.file.path);
+        throw new AppError('You do not have permission to upload to this subject', 403);
+      }
     }
 
     const filePath = req.file.path;
@@ -397,9 +444,11 @@ router.get('/', authorize('teacher', 'admin'), validateQuery(querySchema), async
     if (req.user.role === 'teacher') {
       filter.uploadedBy = req.user._id;
     }
-    if (department) filter.department = department;
+    // Match the stored values case-insensitively and across the semester
+    // spellings used by older uploads.
+    if (department) filter.department = departmentMatcher(department) || department;
     if (subject) filter.subject = subject;
-    if (semester) filter.semester = semester;
+    if (semester) filter.semester = semesterMatcher(semester) || semester;
     if (status) filter.status = status;
 
     const [documents, total] = await Promise.all([

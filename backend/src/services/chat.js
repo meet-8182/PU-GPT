@@ -4,6 +4,7 @@ import { searchChunks } from './ingestion.js';
 import { Conversation, User, Memory } from '../models/index.js';
 import fetch from 'node-fetch';
 import { config } from '../config/index.js';
+import { buildStudentRetrievalFilters } from '../utils/documentScope.js';
 import { detectIntent } from './intentService.js';
 import { extractText } from './ocrService.js';
 import { generateImage } from './imageGenService.js';
@@ -106,8 +107,13 @@ async function ollamaChatWithTimeout(params, timeoutMs) {
  * @param {number} timeoutMs - Timeout in milliseconds
  * @returns {AsyncGenerator} - Stream of chat responses
  */
-async function* ollamaChatStreamWithTimeout(params, timeoutMs) {
+async function* ollamaChatStreamWithTimeout(params, timeoutMs, externalSignal = null) {
   const controller = new AbortController();
+  const onExternalAbort = () => controller.abort();
+  if (externalSignal) {
+    if (externalSignal.aborted) controller.abort();
+    else externalSignal.addEventListener('abort', onExternalAbort, { once: true });
+  }
   const timeoutId = setTimeout(() => {
     console.log(`[Ollama] Stream timeout after ${timeoutMs}ms, aborting...`);
     controller.abort();
@@ -126,6 +132,11 @@ async function* ollamaChatStreamWithTimeout(params, timeoutMs) {
     let firstTokenTime = null;
     
     for await (const chunk of stream) {
+      if (externalSignal?.aborted) {
+        const abortError = new Error('Generation cancelled');
+        abortError.name = 'AbortError';
+        throw abortError;
+      }
       if (!firstTokenTime) {
         firstTokenTime = Date.now();
         console.log(`[Ollama] First token received in ${firstTokenTime - startTime}ms`);
@@ -136,6 +147,11 @@ async function* ollamaChatStreamWithTimeout(params, timeoutMs) {
     
     console.log(`[Ollama] Stream completed in ${Date.now() - startTime}ms, chunks: ${chunkCount}`);
   } catch (error) {
+    if (externalSignal?.aborted) {
+      const abortError = new Error('Generation cancelled');
+      abortError.name = 'AbortError';
+      throw abortError;
+    }
     if (error.name === 'AbortError' || error.message?.includes('abort')) {
       throw new Error(`Ollama stream timed out after ${timeoutMs}ms`);
     }
@@ -143,6 +159,7 @@ async function* ollamaChatStreamWithTimeout(params, timeoutMs) {
     throw error;
   } finally {
     clearTimeout(timeoutId);
+    if (externalSignal) externalSignal.removeEventListener('abort', onExternalAbort);
   }
 }
 
@@ -1034,7 +1051,7 @@ export async function webSearch(query, studentProfile) {
   }
 }
 
-export async function callWebSearchLLM(question, searchResults, studentProfile) {
+export async function callWebSearchLLM(question, searchResults, studentProfile, signal = null) {
   const { college, program, field, fieldCategory, subject, semester } = studentProfile;
 
   // Format search results for LLM context
@@ -1083,7 +1100,7 @@ ${question}`;
       keep_alive: -1,
     },
     stream: true,
-  }, WEB_SEARCH_TIMEOUT_MS);
+  }, WEB_SEARCH_TIMEOUT_MS, signal);
 
   console.log('[WebSearchLLM] Ollama stream response created, waiting for first chunk...');
   return stream;
@@ -1091,7 +1108,7 @@ ${question}`;
 
 async function callLLM(question, context, studentProfile, conversation = null, memories = [], options = {}) {
   const { college, program, field, fieldCategory, subject, semester } = studentProfile;
-  const { analysis = null, topicSparse = false } = options;
+  const { analysis = null, topicSparse = false, signal = null } = options;
 
   // Build retrieved docs string
   const retrievedDocs = context.map((c, i) => {
@@ -1186,7 +1203,7 @@ async function callLLM(question, context, studentProfile, conversation = null, m
       keep_alive: -1,
     },
     stream: true,
-  }, CHAT_TIMEOUT_MS);
+  }, CHAT_TIMEOUT_MS, signal);
 
   console.log('[Chat] Ollama stream response created, waiting for first chunk...');
   return stream;
@@ -1269,13 +1286,14 @@ function getPreviousAnswer(conversation) {
  * @param {Object} params - { studentId, question, subject, conversationId, fileBuffer, fileMimeType, isWebSearchTrigger }
  * @returns {Object} - { stream: AsyncGenerator, needsPermission?, escalated?, webSearch?, fileData? }
  */
-export async function processChatQuestion(studentId, question, subject, conversationId = null, fileBuffer = null, fileMimeType = null, isWebSearchTrigger = false, conversationOverride = null) {
+export async function processChatQuestion(studentId, question, subject, conversationId = null, fileBuffer = null, fileMimeType = null, isWebSearchTrigger = false, conversationOverride = null, signal = null) {
   const student = await User.findById(studentId).lean();
   const studentProfile = {
     college: student?.college || 'Parul University',
     program: student?.program || 'btech',
     field: student?.field || 'Computer Engineering',
     fieldCategory: student?.fieldCategory || 'Engineering',
+    department: student?.department || '',
     subject: subject,
     semester: student?.semester || '1',
   };
@@ -1483,12 +1501,14 @@ export async function processChatQuestion(studentId, question, subject, conversa
       throw new Error(`Unsupported file type: ${fileMimeType}. Allowed: PNG, JPEG, WebP, PDF`);
     }
 
-    // Store original file for conversation history
+    // Store original file for conversation history. Images use the downscaled
+    // data URL produced for vision so a conversation stays small; PDFs are
+    // moved to disk by the chat route and replaced with a URL there.
     const base64 = fileBuffer.toString('base64');
     const dataUrl = `data:${fileMimeType};base64,${base64}`;
     userAttachments.push({
       type: fileData.type,
-      url: dataUrl,
+      url: fileData.type === 'image' ? (fileData.dataUrl || dataUrl) : dataUrl,
       mimeType: fileMimeType,
       originalName: `attachment.${fileMimeType.split('/')[1]}`,
     });
@@ -1554,13 +1574,21 @@ export async function processChatQuestion(studentId, question, subject, conversa
   }
 
   // RAG retrieval. The rewrite is used for retrieval and topic tagging; the UI
-  // still shows the student's original wording.
-  const filters = { subject, college: studentProfile.college };
+  // still shows the student's original wording. Department and semester are
+  // mandatory: an incomplete profile yields no course-material chunks rather
+  // than every document in the collection.
+  const filters = buildStudentRetrievalFilters(
+    { department: student?.department, semester: student?.semester },
+    subject,
+    studentProfile.college
+  );
   const focusTopic = analysis.focusTopic;
   const broadTopic = !focusTopic || isBroadTopic(focusTopic);
   const retrievalQuery = `${analysis.retrievalQuestion} ${subject}`.trim();
   const candidateCount = Math.max(16, analysis.chunkCount * 4);
-  const rawChunks = await searchChunks(retrievalQuery, filters, candidateCount);
+  const rawChunks = filters
+    ? await searchChunks(retrievalQuery, filters, candidateCount)
+    : [];
   const deduped = dedupeChunks(rawChunks);
 
   console.log('[Retrieval] Query:', retrievalQuery);
@@ -1627,7 +1655,7 @@ export async function processChatQuestion(studentId, question, subject, conversa
   // If isWebSearch flag is true (from backslash trigger) and no file attached, do web search
   if (isWebSearch && !activeFileData) {
     console.log('[Chat] isWebSearch flag set, calling confirmWebSearch');
-    return confirmWebSearch(sanitizedQuestion, subject, studentProfile);
+    return confirmWebSearch(sanitizedQuestion, subject, studentProfile, signal);
   }
 
   if (selectedChunks.length === 0 && !activeFileData) {
@@ -1673,7 +1701,7 @@ export async function processChatQuestion(studentId, question, subject, conversa
     studentProfile,
     conversation,
     memories,
-    { analysis, topicSparse }
+    { analysis, topicSparse, signal }
   );
 
   // Wrap stream to emit status events including file processing status
@@ -1699,6 +1727,11 @@ export async function processChatQuestion(studentId, question, subject, conversa
     let chunkCount = 0;
     try {
       for await (const chunk of stream) {
+        if (signal?.aborted) {
+          const abortError = new Error('Generation cancelled');
+          abortError.name = 'AbortError';
+          throw abortError;
+        }
         chunkCount++;
         if (chunk.message?.content) {
           yield { type: 'content', content: chunk.message.content };
@@ -1706,6 +1739,7 @@ export async function processChatQuestion(studentId, question, subject, conversa
       }
       console.log('[processChatQuestion] Stream completed, chunks:', chunkCount);
     } catch (err) {
+      if (err.name === 'AbortError') throw err;
       console.error('[processChatQuestion] Stream iteration error:', err);
       yield { type: 'error', message: err.message || 'Model failed to answer' };
     }
@@ -1802,7 +1836,7 @@ export async function saveConversation(studentId, subject, messages, conversatio
   return conversation;
 }
 
-export async function confirmWebSearch(question, subject, studentProfile) {
+export async function confirmWebSearch(question, subject, studentProfile, signal = null) {
   console.log('[confirmWebSearch] Starting web search for:', question);
   try {
     const searchResults = await webSearch(question, studentProfile);
@@ -1820,7 +1854,7 @@ export async function confirmWebSearch(question, subject, studentProfile) {
       };
     }
 
-    const stream = await callWebSearchLLM(question, searchResults, studentProfile);
+    const stream = await callWebSearchLLM(question, searchResults, studentProfile, signal);
 
     // Wrap stream to emit status events
     const enhancedStream = (async function* () {
@@ -1834,6 +1868,11 @@ export async function confirmWebSearch(question, subject, studentProfile) {
       let chunkCount = 0;
       try {
         for await (const chunk of stream) {
+          if (signal?.aborted) {
+            const abortError = new Error('Generation cancelled');
+            abortError.name = 'AbortError';
+            throw abortError;
+          }
           chunkCount++;
           if (chunk.message?.content) {
             yield { type: 'content', content: chunk.message.content };
@@ -1841,6 +1880,7 @@ export async function confirmWebSearch(question, subject, studentProfile) {
         }
         console.log('[confirmWebSearch] Stream completed, chunks:', chunkCount);
       } catch (err) {
+        if (err.name === 'AbortError') throw err;
         console.error('[confirmWebSearch] Stream iteration error:', err);
         yield { type: 'error', message: err.message || 'Model failed to answer' };
       }
@@ -1876,8 +1916,18 @@ export async function getConversationHistory(studentId, subject = null) {
     .sort({ updatedAt: -1 })
     .lean();
 
+  // Defensive de-duplication: the sidebar and History page must never show the
+  // same conversation twice, even if an older database contains duplicate ids.
+  const seen = new Set();
+  const uniqueConversations = conversations.filter((conv) => {
+    const id = String(conv._id);
+    if (seen.has(id)) return false;
+    seen.add(id);
+    return true;
+  });
+
   // Fix titles for existing conversations that have generic/meaningless titles
-  return conversations.map(conv => {
+  return uniqueConversations.map(conv => {
     let title = conv.title;
     if (!isMeaningfulTitle(title)) {
       title = generateConversationTitle(conv.messages || []);

@@ -27,6 +27,8 @@ export const authApi = {
   login: (email, password) => api.post('/auth/login', { email, password }),
   register: (data) => api.post('/auth/register', data),
   me: () => api.get('/auth/me'),
+  departments: () => api.get('/auth/departments'),
+  updateProfile: (data) => api.patch('/auth/profile', data),
 };
 
 export const documentApi = {
@@ -59,6 +61,7 @@ export const chatApi = {
     });
   },
   history: (params) => api.get('/chat/history', { params }),
+  suggestions: (params) => api.get('/chat/suggestions', { params }),
   getConversation: (id) => api.get(`/chat/history/${id}`),
   getConversationMessages: (id, params) => api.get(`/chat/history/${id}/messages`, { params }),
   deleteConversation: (id) => api.delete(`/chat/history/${id}`),
@@ -87,8 +90,15 @@ export const adminApi = {
   deleteDepartment: (name) => api.delete(`/admin/departments/${encodeURIComponent(name)}`),
   subjects: () => api.get('/admin/subjects'),
   createSubject: (data) => api.post('/admin/subjects', data),
+  updateSubject: (id, data) => api.patch(`/admin/subjects/${id}`, data),
+  deleteSubject: (id) => api.delete(`/admin/subjects/${id}`),
   createTeacher: (data) => api.post('/admin/teachers', data),
+<<<<<<< HEAD
   createUser: (data) => api.post('/admin/users', data),
+=======
+  teacherSubjects: (id) => api.get(`/admin/teachers/${id}/subjects`),
+  setTeacherSubjects: (id, data) => api.put(`/admin/teachers/${id}/subjects`, data),
+>>>>>>> f7f14cea70d36897cfb78cb4af6a075c638b06f6
   users: (params) => api.get('/admin/users', { params }),
   updateUserRole: (id, role) => api.patch(`/admin/users/${id}/role`, { role }),
   deleteUser: (id) => api.delete(`/admin/users/${id}`),
@@ -98,6 +108,7 @@ export const adminApi = {
 export const guestApi = {
   infoStatus: () => api.get('/public/info-status'),
   feedback: (vote) => api.post('/public/feedback', { vote }),
+<<<<<<< HEAD
   /**
    * Ask the public assistant. Uses fetch (not axios) because the caller reads
    * the SSE body incrementally via response.body.getReader(). No auth header is
@@ -109,6 +120,19 @@ export const guestApi = {
     body: JSON.stringify({ message, history }),
     signal,
   }),
+=======
+  /** Ask the public assistant. Returns the raw fetch Response so the caller can read the SSE body. No auth header is sent and nothing is stored server-side. */
+  ask: ({ message, history }, signal) =>
+    fetch('/api/public/ask', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Accept: 'text/event-stream',
+      },
+      body: JSON.stringify({ message, history }),
+      signal,
+    }),
+>>>>>>> f7f14cea70d36897cfb78cb4af6a075c638b06f6
 };
 
 export const universityInfoApi = {

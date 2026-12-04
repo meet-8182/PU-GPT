@@ -1,4 +1,4 @@
-import { useState, useEffect, useRef, useCallback } from 'react';
+import { useState, useEffect, useCallback, useRef } from 'react';
 import { NavLink, useLocation, useNavigate } from 'react-router-dom';
 import {
   History,
@@ -17,10 +17,13 @@ import {
   Database,
   LayoutDashboard,
   GraduationCap,
+  Trash2,
+  BookOpen,
 } from 'lucide-react';
 import { useAuth } from '@/context/AuthContext';
+import { Button } from '@/components/ui/Button';
 import { chatApi } from '@/utils/api';
-import { subscribeToHistoryChanges } from '@/utils/historyEvents';
+import { notifyHistoryChanged, subscribeToHistoryChanges } from '@/utils/historyEvents';
 
 const studentNavItems = [
   { path: '/history', label: 'History', icon: History },
@@ -35,6 +38,7 @@ const teacherNavItems = [
 const adminNavItems = [
   { path: '/admin/dashboard', label: 'Dashboard', icon: LayoutDashboard },
   { path: '/admin/departments', label: 'Departments', icon: Database },
+  { path: '/admin/subjects', label: 'Subjects', icon: BookOpen },
   { path: '/admin/users', label: 'User Management', icon: Users },
   { path: '/admin/university-info', label: 'University Info', icon: GraduationCap },
   { path: '/admin/status', label: 'System Status', icon: Settings },
@@ -52,40 +56,85 @@ export function Sidebar({ collapsed = false, onCollapseChange }) {
   const [recentConversations, setRecentConversations] = useState([]);
   const [recentLoading, setRecentLoading] = useState(false);
   const [recentError, setRecentError] = useState(null);
-  const hasLoadedRecentRef = useRef(false);
+  const [deletingId, setDeletingId] = useState(null);
+  // Monotonic request id: only the newest request may update the dropdown or
+  // clear its loading state, so a slow earlier response cannot leave it stuck.
+  const recentRequestRef = useRef(0);
 
-  // Fetch recent conversations for the dropdown. Background refreshes (after a
-  // new answer is saved) keep the current list visible instead of flashing a
-  // spinner.
+  // Fetch recent conversations for the dropdown.
   const fetchRecentConversations = useCallback(async () => {
     if (!isStudent) return;
-    if (!hasLoadedRecentRef.current) setRecentLoading(true);
+    const requestId = recentRequestRef.current + 1;
+    recentRequestRef.current = requestId;
+    setRecentLoading(true);
     setRecentError(null);
     try {
       const res = await chatApi.history({ limit: 5, page: 1 });
-      setRecentConversations(res.data.conversations || []);
-      hasLoadedRecentRef.current = true;
+      if (recentRequestRef.current !== requestId) return;
+      const conversations = Array.isArray(res.data?.conversations) ? res.data.conversations : [];
+      const seen = new Set();
+      setRecentConversations(conversations.filter((conv) => {
+        if (!conv?.id || seen.has(conv.id)) return false;
+        seen.add(conv.id);
+        return true;
+      }));
     } catch (err) {
       console.error('Failed to fetch recent conversations:', err);
-      if (!hasLoadedRecentRef.current) {
+      if (recentRequestRef.current === requestId) {
         setRecentError('Failed to load recent chats');
       }
     } finally {
-      setRecentLoading(false);
+      if (recentRequestRef.current === requestId) {
+        setRecentLoading(false);
+      }
     }
   }, [isStudent]);
 
-  // Fetch on mount and refresh whenever a conversation is saved or deleted.
+  // Refresh when the student navigates (e.g. back from a chat or History).
   useEffect(() => {
-    if (!isStudent) return;
-    fetchRecentConversations();
-    return subscribeToHistoryChanges(() => {
-      fetchRecentConversations();
-    });
+    if (isStudent) fetchRecentConversations();
+  }, [isStudent, location.pathname, location.search, fetchRecentConversations]);
+
+  // Keep the dropdown in sync with new/deleted conversations from this tab,
+  // other tabs, and the History page.
+  useEffect(() => {
+    if (!isStudent) return undefined;
+    const unsubscribe = subscribeToHistoryChanges(() => fetchRecentConversations());
+    const handleHistoryUpdated = () => fetchRecentConversations();
+    window.addEventListener('pu:history-updated', handleHistoryUpdated);
+    return () => {
+      unsubscribe();
+      window.removeEventListener('pu:history-updated', handleHistoryUpdated);
+    };
   }, [isStudent, fetchRecentConversations]);
 
   const handleNewChat = () => {
     navigate('/ask?new=true', { replace: true });
+  };
+
+  const handleDeleteConversation = async (conversationId, e) => {
+    e.preventDefault();
+    e.stopPropagation();
+    if (!window.confirm('Delete this conversation?')) return;
+    setDeletingId(conversationId);
+    // Remove it from the dropdown immediately; restore on failure.
+    const previous = recentConversations;
+    setRecentConversations((items) => items.filter((item) => item.id !== conversationId));
+    try {
+      await chatApi.deleteConversation(conversationId);
+      const urlParams = new URLSearchParams(location.search);
+      if (urlParams.get('conversation') === conversationId) {
+        navigate('/ask?new=true', { replace: true });
+      }
+      // The history-change subscription refreshes the dropdown and History page.
+      notifyHistoryChanged({ conversationId, deleted: true });
+    } catch (err) {
+      console.error('Failed to delete conversation:', err);
+      setRecentConversations(previous);
+      setRecentError('Failed to delete conversation');
+    } finally {
+      setDeletingId(null);
+    }
   };
 
   const handleHistoryArrowClick = (e) => {
@@ -201,6 +250,14 @@ export function Sidebar({ collapsed = false, onCollapseChange }) {
                         <div className="p-3 text-center text-rust text-sm" role="alert">
                           <AlertCircle className="w-4 h-4 mx-auto mb-1" />
                           <p>{recentError}</p>
+                          <Button
+                            variant="secondary"
+                            size="sm"
+                            className="mt-2"
+                            onClick={fetchRecentConversations}
+                          >
+                            Retry
+                          </Button>
                         </div>
                       )}
                       {!recentLoading && !recentError && recentConversations.length === 0 && (
@@ -215,22 +272,40 @@ export function Sidebar({ collapsed = false, onCollapseChange }) {
                               const urlParams = new URLSearchParams(location.search);
                               const isActiveConv = urlParams.get('conversation') === conv.id;
                               return (
-                                <button
+                                <div
                                   key={conv.id}
-                                  onClick={(e) => handleConversationClick(conv.id, e)}
-                                  role="menuitem"
-                                  className={`flex items-center gap-2 px-3 py-2 rounded-lg text-sm transition-colors w-full text-left ${
+                                  className={`group flex items-center gap-1 rounded-lg transition-colors ${
                                     isActiveConv
                                       ? 'bg-pu-accent text-pu-cream'
                                       : 'text-chalk/70 hover:text-chalk hover:bg-black/10'
                                   }`}
-                                  title={conv.title || 'Untitled conversation'}
                                 >
-                                  <MessageSquare className="w-4 h-4 flex-shrink-0" aria-hidden="true" />
-                                  <span className="truncate flex-1">
-                                    {conv.title || 'Untitled conversation'}
-                                  </span>
-                                </button>
+                                  <button
+                                    onClick={(e) => handleConversationClick(conv.id, e)}
+                                    role="menuitem"
+                                    className="flex items-center gap-2 px-3 py-2 text-sm w-full text-left min-w-0"
+                                    title={conv.title || 'Untitled conversation'}
+                                  >
+                                    <MessageSquare className="w-4 h-4 flex-shrink-0" aria-hidden="true" />
+                                    <span className="truncate flex-1">
+                                      {conv.title || 'Untitled conversation'}
+                                    </span>
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={(e) => handleDeleteConversation(conv.id, e)}
+                                    disabled={deletingId === conv.id}
+                                    className="mr-1 p-1.5 rounded-md opacity-0 group-hover:opacity-100 focus:opacity-100 hover:bg-rust/15 hover:text-rust transition-opacity flex-shrink-0"
+                                    aria-label={`Delete ${conv.title || 'conversation'}`}
+                                    title="Delete conversation"
+                                  >
+                                    {deletingId === conv.id ? (
+                                      <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                                    ) : (
+                                      <Trash2 className="w-3.5 h-3.5" />
+                                    )}
+                                  </button>
+                                </div>
                               );
                             })}
                           <button

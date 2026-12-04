@@ -9,6 +9,7 @@ import { InsightsPage } from '@/pages/InsightsPage';
 import { ImageStudio } from '@/pages/ImageStudio';
 import { AdminDashboardPage } from '@/pages/AdminDashboardPage';
 import { AdminDepartmentsPage } from '@/pages/AdminDepartmentsPage';
+import { AdminSubjectsPage } from '@/pages/AdminSubjectsPage';
 import { AdminUsersPage } from '@/pages/AdminUsersPage';
 import { AdminStatusPage } from '@/pages/AdminStatusPage';
 import { AdminUniversityInfoPage } from '@/pages/AdminUniversityInfoPage';
@@ -92,6 +93,7 @@ export default function App() {
 
         <Route path="/admin/dashboard" element={<ProtectedRoute allowedRoles={['admin']}><WithErrorBoundary><AdminDashboardPage /></WithErrorBoundary></ProtectedRoute>} />
         <Route path="/admin/departments" element={<ProtectedRoute allowedRoles={['admin']}><WithErrorBoundary><AdminDepartmentsPage /></WithErrorBoundary></ProtectedRoute>} />
+        <Route path="/admin/subjects" element={<ProtectedRoute allowedRoles={['admin']}><WithErrorBoundary><AdminSubjectsPage /></WithErrorBoundary></ProtectedRoute>} />
         <Route path="/admin/users" element={<ProtectedRoute allowedRoles={['admin']}><WithErrorBoundary><AdminUsersPage /></WithErrorBoundary></ProtectedRoute>} />
         <Route path="/admin/status" element={<ProtectedRoute allowedRoles={['admin']}><WithErrorBoundary><AdminStatusPage /></WithErrorBoundary></ProtectedRoute>} />
         <Route path="/admin/university-info" element={<ProtectedRoute allowedRoles={['admin']}><WithErrorBoundary><AdminUniversityInfoPage /></WithErrorBoundary></ProtectedRoute>} />

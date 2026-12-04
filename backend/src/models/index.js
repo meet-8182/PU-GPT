@@ -4,6 +4,7 @@ export { Conversation } from './Conversation.js';
 export { GeneratedImage } from './GeneratedImage.js';
 export { College, Taxonomy } from './Taxonomy.js';
 export { Department } from './Department.js';
+export { Subject } from './Subject.js';
 export { Memory } from './Memory.js';
 export { UniversityInfo, INFO_CATEGORIES, INFO_STATUSES } from './UniversityInfo.js';
 export {

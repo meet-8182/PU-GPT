@@ -1,6 +1,7 @@
 import express from 'express';
 import { z } from 'zod';
 import { User } from '../models/index.js';
+import { buildStudentRetrievalFilters } from '../utils/documentScope.js';
 
 const router = express.Router();
 
@@ -59,12 +60,19 @@ async function evalPipeline(params) {
   const focusTopic = analysis.focusTopic;
   const broadTopic = !focusTopic || isBroadTopic(focusTopic);
   const retrievalQuery = (analysis.retrievalQuery || sanitizedQuery || '').trim() + ' ' + (subject || '');
-  const candidateCount = optCandidates || candidates || 20;
+  const candidateCount = optCandidates || 20;
   const requestedChunkCount = topK || 3;
 
-  // Step 4: Retrieval from Chroma
-  const filters = { subject, college: studentProfile.college };
-  const rawChunks = await searchChunks(retrievalQuery, filters, candidateCount);
+  // Step 4: Retrieval from Chroma. Scope to the student's department AND
+  // semester; an incomplete profile returns no material.
+  const filters = buildStudentRetrievalFilters(
+    { department: student.department, semester: student.semester },
+    subject,
+    studentProfile.college
+  );
+  const rawChunks = filters
+    ? await searchChunks(retrievalQuery, filters, candidateCount)
+    : [];
   const deduped = dedupeChunks(rawChunks);
 
   // Rerank by topic if focus topic exists

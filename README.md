@@ -155,9 +155,15 @@ PU-GPT/
 - `GET /api/admin/departments` - List departments
 - `POST /api/admin/departments` - Create department
 - `DELETE /api/admin/departments/:name` - Delete department
-- `GET /api/admin/subjects` - List subjects
-- `POST /api/admin/subjects` - Create subject
+- `GET /api/admin/subjects` - List subjects (includes department, semester and assigned teachers)
+- `POST /api/admin/subjects` - Create subject (requires department and semester)
+- `PATCH /api/admin/subjects/:id` - Update subject, including semester
+- `DELETE /api/admin/subjects/:id` - Delete subject
 - `POST /api/admin/teachers` - Create teacher account
+- `GET /api/admin/teachers/:id/subjects` - List a teacher's assigned subjects
+- `PUT /api/admin/teachers/:id/subjects` - Replace a teacher's subject assignments
+- `POST /api/admin/teachers/:id/subjects` - Assign one subject to a teacher
+- `DELETE /api/admin/teachers/:id/subjects/:subjectId` - Remove a subject assignment
 - `GET /api/admin/users` - List users
 - `PATCH /api/admin/users/:id/role` - Update user role
 - `DELETE /api/admin/users/:id` - Delete user

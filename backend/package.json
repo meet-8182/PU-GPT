@@ -7,7 +7,7 @@
   "scripts": {
     "dev": "node --max-old-space-size=8192 --expose-gc --watch src/index.js",
     "start": "node --max-old-space-size=8192 --expose-gc src/index.js",
-    "test": "jest",
+    "test": "node --test \"tests/*.test.js\"",
     "test:guest": "node --test tests/guest.test.js"
   },
   "dependencies": {

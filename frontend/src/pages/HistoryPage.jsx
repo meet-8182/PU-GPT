@@ -8,18 +8,26 @@ import {
   ChevronLeft, 
   ChevronRight,
   MessageSquare,
-  X,
   AlertCircle
 } from 'lucide-react';
 import { Button } from '@/components/ui/Button';
 import { Select } from '@/components/ui/Select';
-import { Card, CardHeader, CardTitle, CardContent } from '@/components/ui/Card';
+import { Card, CardHeader, CardContent } from '@/components/ui/Card';
 import { chatApi } from '@/utils/api';
 import { notifyHistoryChanged, subscribeToHistoryChanges } from '@/utils/historyEvents';
 import { formatDistanceToNow } from 'date-fns';
 
+function dedupeConversations(items) {
+  const seen = new Set();
+  return items.filter((conversation) => {
+    if (!conversation?.id || seen.has(conversation.id)) return false;
+    seen.add(conversation.id);
+    return true;
+  });
+}
+
 export function HistoryPage() {
-  const { user, isAuthenticated } = useAuth();
+  const { isAuthenticated } = useAuth();
   const navigate = useNavigate();
   const [conversations, setConversations] = useState([]);
   const [loading, setLoading] = useState(false);
@@ -35,8 +43,20 @@ export function HistoryPage() {
     setError(null);
     try {
       const res = await chatApi.history({ page: pagination.page, limit: pagination.limit, subject: subjectFilter });
-      setConversations(res.data.conversations);
-      setPagination(prev => ({ ...prev, ...res.data.pagination }));
+      const data = res.data || {};
+      if (!Array.isArray(data.conversations)) {
+        throw new Error('Unexpected history response');
+      }
+      setConversations(dedupeConversations(data.conversations));
+      const nextPagination = data.pagination || {};
+      // Keep the requested limit: letting a response override it would change
+      // fetchConversations' dependencies and could retrigger the request.
+      setPagination(prev => ({
+        ...prev,
+        page: Number.isFinite(nextPagination.page) ? nextPagination.page : prev.page,
+        total: Number.isFinite(nextPagination.total) ? nextPagination.total : data.conversations.length,
+        pages: Number.isFinite(nextPagination.pages) ? nextPagination.pages : prev.pages,
+      }));
     } catch (err) {
       console.error('Failed to fetch history:', err);
       setError('Failed to load conversation history');
@@ -47,11 +67,14 @@ export function HistoryPage() {
 
   const fetchSubjects = useCallback(async () => {
     try {
-      const res = await chatApi.history({ limit: 100 });
-      const uniqueSubjects = [...new Set(res.data.conversations.map(c => c.subject))];
+      // The history endpoint caps `limit` at 50; asking for more returns a 400
+      // and silently leaves the subject filter empty.
+      const res = await chatApi.history({ limit: 50 });
+      const conversations = Array.isArray(res.data?.conversations) ? res.data.conversations : [];
+      const uniqueSubjects = [...new Set(conversations.map(c => c.subject).filter(Boolean))];
       setSubjects(uniqueSubjects);
-    } catch {
-      console.error('Failed to fetch subjects');
+    } catch (err) {
+      console.error('Failed to fetch subjects:', err);
     }
   }, []);
 
@@ -64,23 +87,36 @@ export function HistoryPage() {
     fetchSubjects();
   }, [isAuthenticated, navigate, fetchConversations, fetchSubjects]);
 
-  // Keep the list current when a conversation is saved (possibly from another
-  // tab) or deleted, without requiring a manual refresh.
+  // Stay in sync when a conversation is created or deleted from another route
+  // or tab without requiring a manual refresh.
   useEffect(() => {
-    if (!isAuthenticated) return;
-    return subscribeToHistoryChanges(() => {
+    if (!isAuthenticated) return undefined;
+    const refresh = () => {
       fetchConversations();
       fetchSubjects();
-    });
+    };
+    const unsubscribe = subscribeToHistoryChanges(refresh);
+    window.addEventListener('pu:history-updated', refresh);
+    return () => {
+      unsubscribe();
+      window.removeEventListener('pu:history-updated', refresh);
+    };
   }, [isAuthenticated, fetchConversations, fetchSubjects]);
 
   const handleDelete = async (id) => {
     if (!confirm('Delete this conversation?')) return;
     setDeletingId(id);
+    const previous = conversations;
+    // Remove immediately so the row disappears without waiting for the API.
+    setConversations((items) => items.filter((item) => item.id !== id));
     try {
       await chatApi.deleteConversation(id);
+      // The history-change subscription refreshes this page (and the sidebar).
       notifyHistoryChanged({ conversationId: id, deleted: true });
-      fetchConversations();
+    } catch (err) {
+      console.error('Failed to delete conversation:', err);
+      setConversations(previous);
+      setError('Failed to delete conversation');
     } finally {
       setDeletingId(null);
     }
@@ -139,7 +175,7 @@ export function HistoryPage() {
               <Loader2 className="w-8 h-8 animate-spin text-amber-chalk mx-auto mb-2" />
               <p className="text-chalk/60">Loading history...</p>
             </div>
-          ) : filteredConversations.length === 0 ? (
+          ) : error ? null : filteredConversations.length === 0 ? (
             <div className="p-12 text-center">
               <MessageSquare className="w-16 h-16 text-chalk/30 mx-auto mb-4" />
               <h3 className="font-display font-medium text-lg text-chalk mb-2">No conversations yet</h3>
