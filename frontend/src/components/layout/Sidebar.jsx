@@ -18,10 +18,12 @@ import {
   LayoutDashboard,
   GraduationCap,
   Trash2,
+  BookOpen,
 } from 'lucide-react';
 import { useAuth } from '@/context/AuthContext';
+import { Button } from '@/components/ui/Button';
 import { chatApi } from '@/utils/api';
-import { subscribeToHistoryChanges } from '@/utils/historyEvents';
+import { notifyHistoryChanged, subscribeToHistoryChanges } from '@/utils/historyEvents';
 
 const studentNavItems = [
   { path: '/history', label: 'History', icon: History },
@@ -36,6 +38,7 @@ const teacherNavItems = [
 const adminNavItems = [
   { path: '/admin/dashboard', label: 'Dashboard', icon: LayoutDashboard },
   { path: '/admin/departments', label: 'Departments', icon: Database },
+  { path: '/admin/subjects', label: 'Subjects', icon: BookOpen },
   { path: '/admin/users', label: 'User Management', icon: Users },
   { path: '/admin/university-info', label: 'University Info', icon: GraduationCap },
   { path: '/admin/status', label: 'System Status', icon: Settings },
@@ -53,20 +56,33 @@ export function Sidebar({ collapsed = false, onCollapseChange }) {
   const [recentConversations, setRecentConversations] = useState([]);
   const [recentLoading, setRecentLoading] = useState(false);
   const [recentError, setRecentError] = useState(null);
-  const [fetched, setFetched] = useState(false);
+  const [deletingId, setDeletingId] = useState(null);
+  // Monotonic request id: only the newest request may update the dropdown or
+  // clear its loading state, so a slow earlier response cannot leave it stuck.
+  const recentRequestRef = useRef(0);
 
-  // Fetch recent conversations for dropdown (only once on mount)
+  // Fetch recent conversations for the dropdown.
   const fetchRecentConversations = useCallback(async () => {
-    if (!isStudent || fetched) return;
+    if (!isStudent) return;
+    const requestId = recentRequestRef.current + 1;
+    recentRequestRef.current = requestId;
     setRecentLoading(true);
     setRecentError(null);
     try {
       const res = await chatApi.history({ limit: 5, page: 1 });
-      setRecentConversations(res.data.conversations || []);
-      setFetched(true);
+      if (recentRequestRef.current !== requestId) return;
+      const conversations = Array.isArray(res.data?.conversations) ? res.data.conversations : [];
+      const seen = new Set();
+      setRecentConversations(conversations.filter((conv) => {
+        if (!conv?.id || seen.has(conv.id)) return false;
+        seen.add(conv.id);
+        return true;
+      }));
     } catch (err) {
       console.error('Failed to fetch recent conversations:', err);
-      setRecentError('Failed to load recent chats');
+      if (recentRequestRef.current === requestId) {
+        setRecentError('Failed to load recent chats');
+      }
     } finally {
       if (recentRequestRef.current === requestId) {
         setRecentLoading(false);
@@ -74,17 +90,23 @@ export function Sidebar({ collapsed = false, onCollapseChange }) {
     }
   }, [isStudent]);
 
-  // Fetch on mount
-  useEffect(() => {
-    if (isStudent) {
-      fetchRecentConversations();
-    }
-  }, [isStudent, fetchRecentConversations]);
-
   // Refresh when the student navigates (e.g. back from a chat or History).
   useEffect(() => {
     if (isStudent) fetchRecentConversations();
   }, [isStudent, location.pathname, location.search, fetchRecentConversations]);
+
+  // Keep the dropdown in sync with new/deleted conversations from this tab,
+  // other tabs, and the History page.
+  useEffect(() => {
+    if (!isStudent) return undefined;
+    const unsubscribe = subscribeToHistoryChanges(() => fetchRecentConversations());
+    const handleHistoryUpdated = () => fetchRecentConversations();
+    window.addEventListener('pu:history-updated', handleHistoryUpdated);
+    return () => {
+      unsubscribe();
+      window.removeEventListener('pu:history-updated', handleHistoryUpdated);
+    };
+  }, [isStudent, fetchRecentConversations]);
 
   const handleNewChat = () => {
     navigate('/ask?new=true', { replace: true });
@@ -104,7 +126,8 @@ export function Sidebar({ collapsed = false, onCollapseChange }) {
       if (urlParams.get('conversation') === conversationId) {
         navigate('/ask?new=true', { replace: true });
       }
-      window.dispatchEvent(new Event('pu:history-updated'));
+      // The history-change subscription refreshes the dropdown and History page.
+      notifyHistoryChanged({ conversationId, deleted: true });
     } catch (err) {
       console.error('Failed to delete conversation:', err);
       setRecentConversations(previous);
@@ -227,6 +250,14 @@ export function Sidebar({ collapsed = false, onCollapseChange }) {
                         <div className="p-3 text-center text-rust text-sm" role="alert">
                           <AlertCircle className="w-4 h-4 mx-auto mb-1" />
                           <p>{recentError}</p>
+                          <Button
+                            variant="secondary"
+                            size="sm"
+                            className="mt-2"
+                            onClick={fetchRecentConversations}
+                          >
+                            Retry
+                          </Button>
                         </div>
                       )}
                       {!recentLoading && !recentError && recentConversations.length === 0 && (

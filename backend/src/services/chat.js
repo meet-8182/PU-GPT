@@ -4,6 +4,7 @@ import { searchChunks } from './ingestion.js';
 import { Conversation, User, Memory } from '../models/index.js';
 import fetch from 'node-fetch';
 import { config } from '../config/index.js';
+import { buildStudentRetrievalFilters } from '../utils/documentScope.js';
 import { detectIntent } from './intentService.js';
 import { extractText } from './ocrService.js';
 import { generateImage } from './imageGenService.js';
@@ -1292,6 +1293,7 @@ export async function processChatQuestion(studentId, question, subject, conversa
     program: student?.program || 'btech',
     field: student?.field || 'Computer Engineering',
     fieldCategory: student?.fieldCategory || 'Engineering',
+    department: student?.department || '',
     subject: subject,
     semester: student?.semester || '1',
   };
@@ -1572,13 +1574,21 @@ export async function processChatQuestion(studentId, question, subject, conversa
   }
 
   // RAG retrieval. The rewrite is used for retrieval and topic tagging; the UI
-  // still shows the student's original wording.
-  const filters = { subject, college: studentProfile.college };
+  // still shows the student's original wording. Department and semester are
+  // mandatory: an incomplete profile yields no course-material chunks rather
+  // than every document in the collection.
+  const filters = buildStudentRetrievalFilters(
+    { department: student?.department, semester: student?.semester },
+    subject,
+    studentProfile.college
+  );
   const focusTopic = analysis.focusTopic;
   const broadTopic = !focusTopic || isBroadTopic(focusTopic);
   const retrievalQuery = `${analysis.retrievalQuestion} ${subject}`.trim();
   const candidateCount = Math.max(16, analysis.chunkCount * 4);
-  const rawChunks = await searchChunks(retrievalQuery, filters, candidateCount);
+  const rawChunks = filters
+    ? await searchChunks(retrievalQuery, filters, candidateCount)
+    : [];
   const deduped = dedupeChunks(rawChunks);
 
   console.log('[Retrieval] Query:', retrievalQuery);
@@ -1906,8 +1916,18 @@ export async function getConversationHistory(studentId, subject = null) {
     .sort({ updatedAt: -1 })
     .lean();
 
+  // Defensive de-duplication: the sidebar and History page must never show the
+  // same conversation twice, even if an older database contains duplicate ids.
+  const seen = new Set();
+  const uniqueConversations = conversations.filter((conv) => {
+    const id = String(conv._id);
+    if (seen.has(id)) return false;
+    seen.add(id);
+    return true;
+  });
+
   // Fix titles for existing conversations that have generic/meaningless titles
-  return conversations.map(conv => {
+  return uniqueConversations.map(conv => {
     let title = conv.title;
     if (!isMeaningfulTitle(title)) {
       title = generateConversationTitle(conv.messages || []);

@@ -1,4 +1,5 @@
 import { User } from '../models/index.js';
+import { buildStudentRetrievalFilters } from '../utils/documentScope.js';
 import { searchChunks } from './ingestion.js';
 import { dedupeChunks } from './followUp.js';
 import { analyzeMessage, scoreChunkForTopic, isBroadTopic } from './followUp.js';
@@ -39,25 +40,32 @@ export async function runPipeline(params) {
   const candidateCount = candidates || 20;
   const requestedChunkCount = topK || 3;
 
-  // Step 3: Retrieval from Chroma
-  const filters = { subject, college: studentProfile.college };
-  const rawChunks = await searchChunks(retrievalQuery, filters, candidateCount);
+  // Step 3: Retrieval from Chroma. Scope to the student's department AND
+  // semester; an incomplete profile returns no material.
+  const filters = buildStudentRetrievalFilters(
+    { department: student.department, semester: student.semester },
+    subject,
+    studentProfile.college
+  );
+  const rawChunks = filters
+    ? await searchChunks(retrievalQuery, filters, candidateCount)
+    : [];
   const deduped = dedupeChunks(rawChunks);
 
   // Rerank by topic if focus topic exists
-  let candidates = deduped;
+  let rankedCandidates = deduped;
   if (!broadTopic && focusTopic) {
-    candidates = deduped
+    rankedCandidates = deduped
       .map(chunk => ({ ...chunk, topicScore: scoreChunkForTopic(chunk, focusTopic, analysis.contentWords) }))
       .filter(chunk => chunk.topicScore > 0 || chunk.score > 0.15)
       .sort((a, b) => (b.topicScore + b.score) - (a.topicScore + a.score));
   } else {
-    candidates = deduped
+    rankedCandidates = deduped
       .filter(chunk => chunk.score > 0.15)
       .sort((a, b) => b.score - a.score);
   }
 
-  let selectedChunks = candidates.slice(0, requestedChunkCount);
+  let selectedChunks = rankedCandidates.slice(0, requestedChunkCount);
 
   // Fallback for new questions with no results
   if (selectedChunks.length === 0 && !analysis.isFollowUp) {
@@ -99,7 +107,7 @@ export async function runPipeline(params) {
 
       // If we have fewer than requestedChunkCount, fill with regular chunks
       if (selectedChunks.length < requestedChunkCount) {
-        const remaining = candidates.slice(0, requestedChunkCount - selectedChunks.length);
+        const remaining = rankedCandidates.slice(0, requestedChunkCount - selectedChunks.length);
         selectedChunks = selectedChunks.concat(remaining);
       }
     }
@@ -150,7 +158,7 @@ export async function runPipeline(params) {
       counts: {
         raw: rawChunks.length,
         deduped: deduped.length,
-        candidates: candidates.length,
+        candidates: rankedCandidates.length,
         selected: selectedChunks.length,
       },
     },

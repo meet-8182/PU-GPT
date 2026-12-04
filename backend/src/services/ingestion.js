@@ -1,5 +1,11 @@
 import { Document } from '../models/index.js';
 import { config } from '../config/index.js';
+import {
+  departmentVariants,
+  normalizeDepartment,
+  normalizeSemester,
+  semesterVariants,
+} from '../utils/documentScope.js';
 import { ChromaClient } from 'chromadb';
 import { Ollama } from 'ollama';
 import fs from 'fs/promises';
@@ -315,9 +321,9 @@ export async function processDocumentWithText(documentId, text, pageTexts = null
     const metadatas = chunks.map((chunk, i) => ({
       documentId: documentId.toString(),
       college: document.college,
-      department: document.department,
+      department: normalizeDepartment(document.department),
       subject: document.subject,
-      semester: document.semester,
+      semester: normalizeSemester(document.semester),
       unit: document.unit || '',
       chunkIndex: chunk.chunkIndex ?? i,
       sourceDoc: filename,
@@ -383,9 +389,9 @@ export async function processDocument(documentId) {
     const metadatas = chunks.map((chunk, i) => ({
       documentId: documentId.toString(),
       college: document.college,
-      department: document.department,
+      department: normalizeDepartment(document.department),
       subject: document.subject,
-      semester: document.semester,
+      semester: normalizeSemester(document.semester),
       unit: document.unit || '',
       chunkIndex: chunk.chunkIndex ?? i,
       sourceDoc: filename,
@@ -414,24 +420,51 @@ export async function processDocument(documentId) {
   }
 }
 
-export async function searchChunks(query, filters = {}, topK = 6) {
-  const collection = await getCollection();
-  
+/**
+ * Build the Chroma `where` clause for a chunk query.
+ *
+ * Department and semester are compared against the known legacy spellings of
+ * the same value (casing, "Semester 2" / "2nd", leading zeroes). Values are
+ * still required to match exactly otherwise, and an empty filter set returns
+ * `undefined` so callers that forgot to scope a query cannot silently read
+ * every document.
+ */
+export function buildChromaWhere(filters = {}) {
   const whereConditions = [];
   if (filters.college) whereConditions.push({ college: { $eq: filters.college } });
-  if (filters.department) whereConditions.push({ department: { $eq: filters.department } });
+  if (filters.department) {
+    const variants = departmentVariants(filters.department);
+    whereConditions.push({
+      department: variants.length === 1
+        ? { $eq: variants[0] }
+        : { $in: variants },
+    });
+  }
   if (filters.subject) whereConditions.push({ subject: { $eq: filters.subject } });
-  if (filters.semester) whereConditions.push({ semester: { $eq: filters.semester } });
+  if (filters.semester) {
+    const variants = semesterVariants(filters.semester);
+    whereConditions.push({
+      semester: variants.length === 1
+        ? { $eq: variants[0] }
+        : { $in: variants },
+    });
+  }
 
-  const where = whereConditions.length === 1 ? whereConditions[0] : 
-                whereConditions.length > 1 ? { $and: whereConditions } : {};
+  if (whereConditions.length === 0) return undefined;
+  if (whereConditions.length === 1) return whereConditions[0];
+  return { $and: whereConditions };
+}
+
+export async function searchChunks(query, filters = {}, topK = 6) {
+  const collection = await getCollection();
+  const where = buildChromaWhere(filters);
 
   const queryEmbedding = await generateEmbeddings([query]);
   
   const results = await collection.query({
     queryEmbeddings: queryEmbedding,
     nResults: topK,
-    where: whereConditions.length > 0 ? where : undefined,
+    where,
   });
 
   if (!results.documents || !results.documents[0] || results.documents[0].length === 0) {

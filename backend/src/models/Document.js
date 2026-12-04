@@ -1,12 +1,13 @@
 import mongoose from 'mongoose';
+import { normalizeDepartment, normalizeSemester } from '../utils/documentScope.js';
 
 const documentSchema = new mongoose.Schema({
   title: { type: String, required: true, trim: true },
   uploadedBy: { type: mongoose.Schema.Types.ObjectId, ref: 'User', required: true },
   college: { type: String, required: true, trim: true },
-  department: { type: String, required: true, trim: true },
+  department: { type: String, required: true, trim: true, set: normalizeDepartment },
   subject: { type: String, required: true, trim: true },
-  semester: { type: String, required: true, trim: true },
+  semester: { type: String, required: true, trim: true, set: normalizeSemester },
   unit: { type: String, trim: true },
   fileUrl: { type: String, required: true },
   fileType: { type: String, required: true },

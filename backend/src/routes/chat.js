@@ -21,6 +21,7 @@ import {
   getConversationMessages,
 } from '../services/chat.js';
 import { config } from '../config/index.js';
+import { buildStudentDocumentFilter } from '../utils/documentScope.js';
 import { noteLoggedInGenerationStart, noteLoggedInGenerationEnd } from '../services/guestLimits.js';
 
 const router = express.Router();
@@ -156,27 +157,23 @@ router.get('/suggestions', authorize('student'), validateQuery(z.object({
 }).transform(d => ({ ...d, subject: d.subject === '' ? undefined : d.subject }))), async (req, res, next) => {
   try {
     const { subject } = req.query;
-    const baseFilter = { status: 'indexed' };
-    if (subject) baseFilter.subject = subject;
-    if (req.user.department) baseFilter.department = req.user.department;
-    if (req.user.semester) baseFilter.semester = String(req.user.semester);
+    const extra = { status: 'indexed' };
+    if (subject) extra.subject = subject;
+
+    // Recommendations must follow the same department AND semester scope as
+    // retrieval. Never fall back to all indexed documents when the profile is
+    // incomplete or no material matches.
+    const baseFilter = buildStudentDocumentFilter(req.user, extra);
+    if (!baseFilter) {
+      return res.json({ suggestions: [], reason: 'Complete your department and semester in Settings.' });
+    }
 
     const selectFields = 'title subject unit semester';
-    let documents = await Document.find(baseFilter)
+    const documents = await Document.find(baseFilter)
       .select(selectFields)
       .sort({ uploadedAt: -1 })
       .limit(8)
       .lean();
-
-    // If the profile filters are too narrow, fall back to the selected subject
-    // (still real materials, never random prompts).
-    if (documents.length === 0 && subject) {
-      documents = await Document.find({ status: 'indexed', subject })
-        .select(selectFields)
-        .sort({ uploadedAt: -1 })
-        .limit(8)
-        .lean();
-    }
 
     if (documents.length === 0) {
       return res.json({ suggestions: [] });
@@ -514,15 +511,10 @@ router.post('/ask', authorize('student'), upload.single('file'), async (req, res
 
     // Build messages with attachments
     // Use original question (with backslash) for user message display
-    const userMessage = {
-      role: 'user',
-      content: req.body.question || (fileBuffer ? '[File]' : ''),
-      citations: [],
-      attachments: userAttachments, // Include all attachment types (image, pdf)
-      timestamp: new Date(),
-      kind: result.messageKind || 'normal',
-    };
-
+   // Update the existing user message with processed attachments
+  userMessage.content = rawQuestion || (fileBuffer ? '[File]' : '');
+  userMessage.attachments = userAttachments;
+  userMessage.kind = result.messageKind || 'normal';
     // Include file data in assistant message for follow-up context
     const assistantMessage = {
       role: 'assistant',
@@ -540,8 +532,7 @@ router.post('/ask', authorize('student'), upload.single('file'), async (req, res
       kind: result.webSearch ? 'normal' : 'normal',
     };
 
-    // Get existing messages from the conversation we already have
-    const existingMessages = conversation.messages || [];
+
     
     const messages = [
       ...existingMessages,

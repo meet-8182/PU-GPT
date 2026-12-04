@@ -2,6 +2,7 @@ import { z } from 'zod';
 import express from 'express';
 import bcrypt from 'bcryptjs';
 import { User, Department } from '../models/index.js';
+import { normalizeDepartment, normalizeSemester } from '../utils/documentScope.js';
 import {
   requireAuth,
   generateToken,
@@ -65,7 +66,7 @@ router.post('/register', registerRateLimit, validate(registerSchema), async (req
       email: normalizedEmail,
       passwordHash: password,
       role: 'student',
-      department,
+      department: normalizeDepartment(department),
       subjects: subjects || [],
     });
 
@@ -157,7 +158,10 @@ router.patch('/profile', requireAuth, validate(profileSchema), async (req, res, 
   try {
     const updates = {};
     for (const key of ['department', 'semester', 'college', 'program', 'fieldCategory', 'field']) {
-      if (req.body[key] !== undefined) updates[key] = req.body[key];
+      if (req.body[key] === undefined) continue;
+      if (key === 'department') updates[key] = normalizeDepartment(req.body[key]);
+      else if (key === 'semester') updates[key] = normalizeSemester(req.body[key]);
+      else updates[key] = req.body[key];
     }
 
     if (Object.keys(updates).length === 0) {
